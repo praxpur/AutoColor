@@ -132,7 +132,28 @@ namespace AutoColor
             if (due < TimeSpan.FromSeconds(1)) due = TimeSpan.FromSeconds(1);
             timer.Change(due, System.Threading.Timeout.InfiniteTimeSpan);
         }
-        private void ShowSettings() { using (SettingsForm form = new SettingsForm(settings)) { if (form.ShowDialog() != DialogResult.OK || form.Value == null) return; settings = form.Value; try { settings.Save(); Startup.SetEnabled(settings.StartWithWindows); } catch { } ApplyForNow(); Reschedule(); } }
+        private void ShowSettings()
+        {
+            using (SettingsForm form = new SettingsForm(settings))
+            {
+                if (form.ShowDialog() != DialogResult.OK || form.Value == null) return;
+                settings = form.Value;
+                try { settings.Save(); }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("设置已应用于当前会话，但保存到文件失败；重启程序后将无法保留这些设置。\r\n\r\n" + ex.Message,
+                        "Auto Color", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                try { Startup.SetEnabled(settings.StartWithWindows); }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("开机启动设置更新失败。\r\n\r\n" + ex.Message,
+                        "Auto Color", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                ApplyForNow();
+                Reschedule();
+            }
+        }
         private void Quit()
         {
             quitting = true;
