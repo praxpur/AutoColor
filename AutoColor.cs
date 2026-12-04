@@ -90,27 +90,58 @@ namespace AutoColor
             Icon extracted = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             icon = extracted != null ? extracted : (Icon)SystemIcons.Application.Clone();
             tray = new NotifyIcon { Icon = icon, Text = "Auto Color", Visible = true };
-            ContextMenuStrip menu = new ContextMenuStrip(); menu.Items.Add("立即切换为日间主题", null, delegate { Theme.Apply(true); Reschedule(); }); menu.Items.Add("立即切换为夜间主题", null, delegate { Theme.Apply(false); Reschedule(); }); menu.Items.Add(new ToolStripSeparator()); menu.Items.Add("设置…", null, delegate { ShowSettings(); }); menu.Items.Add("退出", null, delegate { Quit(); }); tray.ContextMenuStrip = menu; tray.DoubleClick += delegate { ShowSettings(); };
-            timer = new System.Threading.Timer(delegate { OnTimer(); }, null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite); SystemEvents.PowerModeChanged += OnPowerModeChanged; SystemEvents.TimeChanged += OnTimeChanged; Reschedule(); ApplyForNow();
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("立即切换为日间主题", null, delegate { Theme.RequestApply(true, true, 0); Reschedule(); });
+            menu.Items.Add("立即切换为夜间主题", null, delegate { Theme.RequestApply(false, true, 0); Reschedule(); });
+            menu.Items.Add("修复半色显示（重刷当前主题）", null, delegate { RepairCurrentTheme(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("设置…", null, delegate { ShowSettings(); });
+            menu.Items.Add("退出", null, delegate { Quit(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { ShowSettings(); };
+            timer = new System.Threading.Timer(delegate { OnTimer(); }, null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.TimeChanged += OnTimeChanged;
+            Reschedule();
+            ApplyForNow(0, false);
         }
-        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e) { if (e.Mode != PowerModes.Resume) return; OnTimer(); }
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != PowerModes.Resume) return;
+            if (quitting) return;
+            try { ApplyForNow(2500, false); }
+            finally { SafeReschedule(); }
+        }
         private void OnTimeChanged(object sender, EventArgs e) { OnTimer(); }
         private void OnTimer()
         {
             if (quitting) return;
-            try { ApplyForNow(); }
+            try { ApplyForNow(0, false); }
             finally { SafeReschedule(); }
         }
         private void SafeReschedule() { try { Reschedule(); } catch (ObjectDisposedException) { } catch (InvalidOperationException) { } }
-        private void ApplyForNow()
+        private void ApplyForNow(int delayMs, bool force)
         {
             try
             {
                 DateTime now = DateTime.Now, day, night;
                 GetSchedule(now.Date, out day, out night);
-                Theme.Apply(IsDaytime(now, day, night));
+                Theme.RequestApply(IsDaytime(now, day, night), force, delayMs);
             }
             catch { /* registry or schedule failure: keep running */ }
+        }
+        private void RepairCurrentTheme()
+        {
+            bool fallbackLight = true;
+            try
+            {
+                DateTime now = DateTime.Now, day, night;
+                GetSchedule(now.Date, out day, out night);
+                fallbackLight = IsDaytime(now, day, night);
+            }
+            catch { /* schedule failure: fall back to light */ }
+            bool targetLight = Theme.GetEffectiveLight(fallbackLight);
+            Theme.RequestRepair(targetLight);
         }
         private static bool IsDaytime(DateTime now, DateTime day, DateTime night) { return day <= night ? now >= day && now < night : now >= day || now < night; }
         private void GetSchedule(DateTime date, out DateTime day, out DateTime night)
@@ -150,7 +181,7 @@ namespace AutoColor
                     MessageBox.Show("开机启动设置更新失败。\r\n\r\n" + ex.Message,
                         "Auto Color", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
-                ApplyForNow();
+                ApplyForNow(0, false);
                 Reschedule();
             }
         }
@@ -161,6 +192,7 @@ namespace AutoColor
             SystemEvents.TimeChanged -= OnTimeChanged;
             try { timer.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite); } catch (ObjectDisposedException) { }
             try { timer.Dispose(); } catch (ObjectDisposedException) { }
+            Theme.Shutdown();
             tray.Visible = false; tray.Dispose(); icon.Dispose(); ExitThread();
         }
     }
@@ -306,8 +338,206 @@ namespace AutoColor
     internal static class Startup { internal static void SetEnabled(bool enabled) { using (RegistryKey key = Registry.CurrentUser.CreateSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")) { if (key == null) return; if (enabled) key.SetValue("AutoColor", "\"" + Application.ExecutablePath + "\""); else key.DeleteValue("AutoColor", false); } } }
     internal static class Theme
     {
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
-        internal static void Apply(bool light) { using (RegistryKey key = Registry.CurrentUser.CreateSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")) { key.SetValue("AppsUseLightTheme", light ? 1 : 0, RegistryValueKind.DWord); key.SetValue("SystemUsesLightTheme", light ? 1 : 0, RegistryValueKind.DWord); } UIntPtr result; SendMessageTimeout(new IntPtr(0xffff), 0x001A, UIntPtr.Zero, "ImmersiveColorSet", 2, 5000, out result); }
+        private const string PersonalizeKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+        private const uint WmSettingChange = 0x001A;
+        private const uint SmtoAbortIfHung = 0x0002;
+        private static readonly IntPtr HwndBroadcast = new IntPtr(0xffff);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+
+        private sealed class Request
+        {
+            internal bool Light;
+            internal bool Force;
+            internal bool Repair;
+            internal int DelayMs;
+        }
+
+        private static readonly object Sync = new object();
+        private static readonly AutoResetEvent WakeEvent = new AutoResetEvent(false);
+        private static Thread worker;
+        private static Request pending;
+        private static int generation;
+        private static bool shuttingDown;
+
+        internal static bool GetEffectiveLight(bool fallbackLight)
+        {
+            try
+            {
+                int apps, system;
+                if (TryReadState(out apps, out system) && (apps == 0 || apps == 1) && apps == system)
+                    return apps == 1;
+            }
+            catch { /* registry read failure: fall back to schedule */ }
+            return fallbackLight;
+        }
+
+        internal static void RequestApply(bool light, bool force, int delayMs)
+        {
+            Enqueue(new Request { Light = light, Force = force, Repair = false, DelayMs = delayMs });
+        }
+
+        internal static void RequestRepair(bool light)
+        {
+            Enqueue(new Request { Light = light, Force = true, Repair = true, DelayMs = 0 });
+        }
+
+        internal static void Shutdown()
+        {
+            lock (Sync)
+            {
+                shuttingDown = true;
+                pending = null;
+                generation++;
+                WakeEvent.Set();
+            }
+        }
+
+        private static void Enqueue(Request req)
+        {
+            lock (Sync)
+            {
+                if (shuttingDown) return;
+                if (worker == null)
+                {
+                    worker = new Thread(WorkerLoop) { IsBackground = true, Name = "AutoColor.ThemeWorker" };
+                    worker.Start();
+                }
+                pending = req;
+                generation++;
+                WakeEvent.Set();
+            }
+        }
+
+        private static void WorkerLoop()
+        {
+            while (true)
+            {
+                Request req;
+                int myGen;
+                lock (Sync)
+                {
+                    if (shuttingDown) return;
+                    if (pending == null)
+                    {
+                        req = null;
+                        myGen = 0;
+                    }
+                    else
+                    {
+                        req = pending;
+                        pending = null;
+                        myGen = generation;
+                    }
+                }
+                if (req == null)
+                {
+                    WakeEvent.WaitOne();
+                    continue;
+                }
+
+                try
+                {
+                    if (req.DelayMs > 0 && WaitInterrupted(req.DelayMs, myGen)) continue;
+                    Execute(req, myGen);
+                }
+                catch { /* registry or broadcast failure: keep worker alive */ }
+            }
+        }
+
+        private static bool WaitInterrupted(int ms, int myGen)
+        {
+            lock (Sync)
+            {
+                if (shuttingDown || generation != myGen) return true;
+            }
+            if (WakeEvent.WaitOne(ms)) return true;
+            lock (Sync)
+            {
+                return shuttingDown || generation != myGen;
+            }
+        }
+
+        private static bool IsCancelled(int myGen)
+        {
+            lock (Sync) { return shuttingDown || generation != myGen; }
+        }
+
+        private static void Execute(Request req, int myGen)
+        {
+            if (req.Repair)
+            {
+                int opposite = req.Light ? 0 : 1;
+                WriteBoth(opposite);
+                BroadcastImmersiveColorSet();
+                if (WaitInterrupted(450, myGen)) return;
+            }
+            else if (!req.Force && IsInSync(req.Light))
+            {
+                return;
+            }
+
+            int target = req.Light ? 1 : 0;
+            // Staged update avoids the Win11 explorer/XAML Islands race caused by
+            // changing both Personalize keys with a single broadcast.
+            WriteValue("SystemUsesLightTheme", target);
+            BroadcastImmersiveColorSet();
+            if (WaitInterrupted(180, myGen)) return;
+
+            WriteValue("AppsUseLightTheme", target);
+            BroadcastImmersiveColorSet();
+            if (WaitInterrupted(200, myGen)) return;
+
+            if (!IsCancelled(myGen)) BroadcastImmersiveColorSet();
+        }
+
+        private static bool IsInSync(bool light)
+        {
+            int target = light ? 1 : 0;
+            int apps, system;
+            return TryReadState(out apps, out system) && apps == target && system == target;
+        }
+
+        private static bool TryReadState(out int apps, out int system)
+        {
+            apps = -1;
+            system = -1;
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(PersonalizeKey, false))
+            {
+                if (key == null) return false;
+                object a = key.GetValue("AppsUseLightTheme");
+                object s = key.GetValue("SystemUsesLightTheme");
+                if (a is int) apps = (int)a;
+                if (s is int) system = (int)s;
+            }
+            return apps != -1 && system != -1;
+        }
+
+        private static void WriteBoth(int value)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(PersonalizeKey))
+            {
+                if (key == null) return;
+                key.SetValue("SystemUsesLightTheme", value, RegistryValueKind.DWord);
+                key.SetValue("AppsUseLightTheme", value, RegistryValueKind.DWord);
+            }
+        }
+
+        private static void WriteValue(string name, int value)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(PersonalizeKey))
+            {
+                if (key == null) return;
+                key.SetValue(name, value, RegistryValueKind.DWord);
+            }
+        }
+
+        private static void BroadcastImmersiveColorSet()
+        {
+            UIntPtr result;
+            SendMessageTimeout(HwndBroadcast, WmSettingChange, UIntPtr.Zero, "ImmersiveColorSet", SmtoAbortIfHung, 2000, out result);
+        }
     }
     internal static class SunTimes
     {
