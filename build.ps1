@@ -1,7 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
 if (-not (Test-Path $compiler)) { throw 'csc.exe not found (.NET Framework).' }
-New-Item -ItemType Directory -Force -Path .\dist | Out-Null
-& $compiler /nologo /target:winexe /optimize+ /out:dist\AutoColor.exe /win32icon:icon.ico /win32manifest:app.manifest /r:System.Windows.Forms.dll /r:System.Drawing.dll AutoColor.cs
+
+$distDir = Join-Path $PSScriptRoot 'dist'
+$outExe = Join-Path $distDir 'AutoColor.exe'
+$iconPath = Join-Path $PSScriptRoot 'icon.ico'
+$manifestPath = Join-Path $PSScriptRoot 'app.manifest'
+$sourcePath = Join-Path $PSScriptRoot 'AutoColor.cs'
+
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+& $compiler /nologo /warn:4 /target:winexe /optimize+ "/out:$outExe" "/win32icon:$iconPath" "/win32manifest:$manifestPath" /r:System.Windows.Forms.dll /r:System.Drawing.dll $sourcePath
 if ($LASTEXITCODE -ne 0) { throw "csc failed: $LASTEXITCODE" }
-Write-Host 'OK: dist\AutoColor.exe'
+Write-Host "OK: $outExe"
